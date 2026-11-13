@@ -868,24 +868,27 @@ export class CurtainDevice extends GenericDevice {
                   : position < this.lastKnownPosition
                     ? 0
                     : 2
-                try {
-                  const result = await this.setState({
-                    position: this.toSwitchBotPosition(position),
-                  })
-                  if (result === false || result?.success === false) {
-                    throw new Error(result?.reason ?? 'Curtain position command failed')
+                // Answer HomeKit now: a BLE move can outlast Homebridge's write timeout.
+                void (async () => {
+                  try {
+                    const result = await this.setState({
+                      position: this.toSwitchBotPosition(position),
+                    })
+                    if (result === false || result?.success === false) {
+                      throw new Error(result?.reason ?? 'Curtain position command failed')
+                    }
+                    this.lastKnownPosition = position
+                    if (bleDevice?.hasBLE?.()) {
+                      this.positionBeforeCommand = previousPosition
+                    }
+                    this.preferLocalPositionUntil = Date.now() + 30000
+                  } catch (error) {
+                    this.lastTargetPosition = this.lastKnownPosition
+                    this.log.error(`[${this.opts.id}] Curtain position command failed:`, error)
+                  } finally {
+                    this.positionState = 2
                   }
-                  this.lastKnownPosition = position
-                  if (bleDevice?.hasBLE?.()) {
-                    this.positionBeforeCommand = previousPosition
-                  }
-                  this.preferLocalPositionUntil = Date.now() + 30000
-                } catch (error) {
-                  this.lastTargetPosition = this.lastKnownPosition
-                  throw error
-                } finally {
-                  this.positionState = 2
-                }
+                })()
               },
               refreshAfterSet: ['CurrentPosition', 'TargetPosition', 'PositionState'],
             },
