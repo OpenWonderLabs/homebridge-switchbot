@@ -37,6 +37,7 @@ import type { SwitchBotPluginConfig } from '../settings.js'
 
 import { Buffer } from 'node:buffer'
 
+import { toMireds } from '../deviceCommandMapper.js'
 import { MATTER_ATTRIBUTE_IDS, MATTER_CLUSTER_IDS } from '../utils.js'
 import { DeviceBase } from './deviceBase.js'
 
@@ -197,6 +198,18 @@ export class GenericDevice extends DeviceBase {
 
   private stateCache?: { at: number, value: any }
   private stateInFlight?: Promise<any>
+
+  /**
+   * Color temperature in mireds, which is what HomeKit and Matter expect. node-switchbot reports
+   * kelvin, so a reading above 1000 (or a `kelvin` field) is converted. Falls back to 400 (2500K).
+   */
+  protected async readMireds(): Promise<number> {
+    const s = await this.getState()
+    if (typeof s?.colorTemperature === 'number') { return toMireds(s.colorTemperature) }
+    if (typeof s?.color_temp === 'number') { return toMireds(s.color_temp) }
+    if (typeof s?.kelvin === 'number' && s.kelvin > 0) { return toMireds(s.kelvin) }
+    return 400
+  }
 
   async getState(): Promise<any> {
     if (this.stateCache && (Date.now() - this.stateCache.at) < GenericDevice.STATE_TTL_MS) {
@@ -450,17 +463,13 @@ export class GenericDevice extends DeviceBase {
           ...(typeof state.colorTemperature === 'number' || typeof state.kelvin === 'number'
             ? {
                 colorTemperature: {
-                  read: async () => typeof (await this.getState()).colorTemperature === 'number'
-                    ? (await this.getState()).colorTemperature
-                    : Math.round(1000000 / ((await this.getState()).kelvin ?? 2500)),
+                  read: async () => this.readMireds(),
                   write: async (v: any) => this.setState({
                     colorTemperature: Number(v),
                   }),
                 },
                 [MATTER_ATTRIBUTE_IDS.ColorControl.ColorTemperatureMireds]: {
-                  read: async () => typeof (await this.getState()).colorTemperature === 'number'
-                    ? (await this.getState()).colorTemperature
-                    : Math.round(1000000 / ((await this.getState()).kelvin ?? 2500)),
+                  read: async () => this.readMireds(),
                   write: async (v: any) => this.setState({
                     colorTemperature: Number(v),
                   }),
@@ -1224,15 +1233,7 @@ export class LightDevice extends GenericDevice {
             ColorTemperature: {
               props: { minValue: 153, maxValue: 500, minStep: 1 },
               get: async () => {
-                const s = await this.getState()
-                // prefer mired if provided
-                if (s && typeof s.colorTemperature === 'number') { return s.colorTemperature }
-                if (s && typeof s.color_temp === 'number') { return s.color_temp }
-                // some devices provide kelvin
-                if (s && typeof s.kelvin === 'number' && s.kelvin > 0) {
-                  return Math.round(1000000 / s.kelvin)
-                }
-                return 400
+                return this.readMireds()
               },
               set: async (v: any) => {
                 await this.setState({
@@ -1394,7 +1395,7 @@ export class LightDevice extends GenericDevice {
             },
             colorTemperature: {
               read: async () => {
-                const s = await this.getState(); if (typeof s.colorTemperature === 'number') { return s.colorTemperature } if (typeof s.kelvin === 'number') { return Math.round(1000000 / s.kelvin) } return 400
+                return this.readMireds()
               },
               write: async (v: any) => this.setState({
                 colorTemperature: Number(v),
@@ -1402,7 +1403,7 @@ export class LightDevice extends GenericDevice {
             },
             [MATTER_ATTRIBUTE_IDS.ColorControl.ColorTemperatureMireds]: {
               read: async () => {
-                const s = await this.getState(); if (typeof s.colorTemperature === 'number') { return s.colorTemperature } if (typeof s.kelvin === 'number') { return Math.round(1000000 / s.kelvin) } return 400
+                return this.readMireds()
               },
               write: async (v: any) => this.setState({
                 colorTemperature: Number(v),
