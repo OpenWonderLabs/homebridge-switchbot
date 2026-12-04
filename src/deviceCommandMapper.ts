@@ -35,6 +35,22 @@ export function toKelvin(value: number): number {
   return Math.round(Math.min(6500, Math.max(2700, kelvin)))
 }
 
+/** Color temperature range HomeKit and Matter accept, in mireds */
+export const MIN_MIREDS = 153
+export const MAX_MIREDS = 500
+
+/**
+ * The reverse of toKelvin: node-switchbot reports color temperature in kelvin (2700-6500), but
+ * HomeKit and Matter read it in mireds. Values above 1000 are taken as kelvin; smaller values are
+ * already mireds. The result is kept inside 153-500 so HomeKit does not reject it.
+ */
+export function toMireds(value: number): number {
+  const mireds = value > 1000
+    ? 1_000_000 / value
+    : value
+  return Math.round(Math.min(MAX_MIREDS, Math.max(MIN_MIREDS, mireds)))
+}
+
 /** Hue 0-360, saturation 0-100, at full value, to RGB 0-255 */
 export function hsToRgb(hue: number, saturation: number): [number, number, number] {
   const h = (((hue % 360) + 360) % 360) / 60
