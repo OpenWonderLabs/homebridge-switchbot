@@ -114,7 +114,8 @@ export class SwitchBotMatterPlatform {
       return
     }
 
-    const devices = (this.config as any)?.devices ?? []
+    const devices = ((this.config as any)?.devices ?? []).filter((dev: any) => dev.enabled !== false)
+    await this.unregisterDisabledAccessories()
     const createdDevices: { created: any, d: any, type: string, useMatter: boolean, matterAvailable: boolean }[] = []
     for (const raw of devices) {
       // Normalize config keys from UI schema to internal shape (for cross-platform consistency)
@@ -323,6 +324,28 @@ export class SwitchBotMatterPlatform {
    * Compute a hash of the current device config for change detection.
    * @returns {string} JSON string hash of device config
    */
+  /**
+   * Unregister cached accessories for devices with `enabled: false`. loadDevices() used to
+   * register every configured device, so turning one off in the UI left it published.
+   */
+  private async unregisterDisabledAccessories(): Promise<void> {
+    const disabledIds = new Set(((this.config as any)?.devices ?? []).filter((d: any) => d.enabled === false).map((d: any) => d.deviceId ?? d.id))
+    const disabledAccessories = [...this.accessories.entries()].filter(([, a]) => disabledIds.has(a?.context?.deviceId))
+    if (disabledAccessories.length === 0 || !this.api || !(this.api as any).matter || typeof (this.api as any).matter.unregisterPlatformAccessories !== 'function') {
+      return
+    }
+    try {
+      await (this.api as any).matter.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, disabledAccessories.map(([, a]) => a))
+      this.log.info(`Unregistered ${disabledAccessories.length} disabled Matter accessory(ies)`)
+      for (const [uuid] of disabledAccessories) {
+        this.accessories.delete(uuid)
+        this.registeredMatterUUIDs.delete(uuid)
+      }
+    } catch (e) {
+      this.log.warn('Failed to unregister disabled Matter accessories', e)
+    }
+  }
+
   private getConfigHash(): string {
     // Create a simple hash of current device config to detect changes
     const devices = (this.config as any)?.devices ?? []
@@ -330,6 +353,7 @@ export class SwitchBotMatterPlatform {
       id: d.deviceId ?? d.id,
       type: d.configDeviceType ?? d.type,
       name: d.configDeviceName ?? d.name,
+      enabled: d.enabled !== false,
     })))
   }
 
@@ -345,7 +369,7 @@ export class SwitchBotMatterPlatform {
     if (currentHash !== this.lastConfigHash) {
       this.log.info('[SwitchBot] Detected config changes, reloading devices...')
       // Identify device IDs in new config
-      const devicesInConfig = new Set(((this.config as any)?.devices ?? []).map((d: any) => d.deviceId ?? d.id))
+      const devicesInConfig = new Set(((this.config as any)?.devices ?? []).filter((d: any) => d.enabled !== false).map((d: any) => d.deviceId ?? d.id))
       // Find accessories to remove (not in config)
       const accessoriesToRemove: any[] = []
       for (const [uuid, accessory] of this.accessories.entries()) {
