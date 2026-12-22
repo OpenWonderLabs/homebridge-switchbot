@@ -206,8 +206,11 @@ export class GenericDevice extends DeviceBase {
     if (this.stateInFlight) {
       return this.stateInFlight
     }
-    this.stateInFlight = this.fetchState()
+    const request = this.fetchState()
       .then((value) => {
+        if (this.stateInFlight !== request) {
+          return this.getState()
+        }
         if (value === GenericDevice.UNREADABLE) {
           // Do not cache a failure. Caching it would hold every characteristic
           // at its fallback for the whole window after one transient error.
@@ -220,9 +223,27 @@ export class GenericDevice extends DeviceBase {
         return value
       })
       .finally(() => {
-        this.stateInFlight = undefined
+        if (this.stateInFlight === request) {
+          this.stateInFlight = undefined
+        }
       })
-    return this.stateInFlight
+    this.stateInFlight = request
+    return request
+  }
+
+  protected replaceCachedState(value?: any): void {
+    // An older request must neither repopulate the cache nor return its stale reading.
+    this.stateInFlight = undefined
+    this.stateCache = value === undefined
+      ? undefined
+      : {
+          at: Date.now(),
+          value,
+        }
+  }
+
+  protected readDeviceStatus(device: any): Promise<any> {
+    return device.getStatus()
   }
 
   protected async fetchState(): Promise<any> {
@@ -249,7 +270,7 @@ export class GenericDevice extends DeviceBase {
           // exposes id/name/deviceType/mac but carries no readings, so a caller
           // reading state.temperature would get undefined. Ask it for status.
           if (device && typeof device.getStatus === 'function') {
-            const status = await device.getStatus()
+            const status = await this.readDeviceStatus(device)
             if (status && typeof status === 'object') {
               return status
             }
@@ -1509,12 +1530,57 @@ export class VacuumDevice extends GenericDevice {
   }
 }
 
+interface LockCommand {
+  id: number
+  target: number
+  expiresAt?: number
+  confirmed?: number
+  timers: NodeJS.Timeout[]
+  publish?: (current: number) => void
+}
+
+const LOCK_CONFIRMATION_WINDOW_MS = 20_000
+
 export class LockDevice extends GenericDevice {
+  private trackHapStatusReads = false
+  private statusReadOrder = 0
+  private readonly statusReads = new WeakMap<object, number>()
+
+  protected readDeviceStatus(device: any): Promise<any> {
+    if (this.trackHapStatusReads && device.hasAPI?.() && typeof device.getLockInfo === 'function') {
+      // The normalized SDK status substitutes 'locked' for a missing API field.
+      return device.getLockInfo()
+    }
+    return super.readDeviceStatus(device)
+  }
+
+  protected async fetchState(): Promise<any> {
+    if (!this.trackHapStatusReads) {
+      return super.fetchState()
+    }
+    const order = ++this.statusReadOrder
+    const state = await super.fetchState()
+    if (state && typeof state === 'object') {
+      const reading = { ...state }
+      this.statusReads.set(reading, order)
+      return reading
+    }
+    return state
+  }
+
   createHAPAccessory(api: any) {
     const deviceType = String(this.opts.deviceType ?? this.opts.type).toLowerCase()
     const isClassicLock = deviceType === 'smart lock' || deviceType === 'lock'
-    const readLockState = async () => {
-      const state = await this.getState()
+    const bleEnabled = this.cfg.nodeClientConfig?.enableBLE ?? this.cfg.enableBLE
+    const refreshAfterCommand = bleEnabled === false && isClassicLock
+    this.trackHapStatusReads = refreshAfterCommand
+    let commandId = 0
+    let stateRevision = 0
+    let lastReadOrder = 0
+    let lastObserved: number | undefined
+    let command: LockCommand | undefined
+
+    const lockStateValue = (state: any) => {
       if (isClassicLock && state?.lockState === 'locked') {
         return 1
       }
@@ -1526,19 +1592,172 @@ export class LockDevice extends GenericDevice {
         : 0
     }
 
+    const readLockState = async () => lockStateValue(await this.getState())
+    const knownLockState = (state: any) => state?.lockState === 'locked' || state?.lockState === 'unlocked'
+      || typeof state?.locked === 'boolean'
+
+    const observe = (state: any) => {
+      if (!knownLockState(state)) {
+        return
+      }
+      const order = this.statusReads.get(state)
+      if (order === undefined || order < lastReadOrder) {
+        return
+      }
+      lastReadOrder = order
+      lastObserved = lockStateValue(state)
+      return lastObserved
+    }
+
+    const finish = (active: LockCommand, reason: string) => {
+      active.timers.forEach(timer => clearTimeout(timer))
+      active.timers.length = 0
+      this.log.debug(`[${this.opts.id}] Lock command ${active.id}: ${reason}`)
+    }
+
+    const confirm = (active: LockCommand, state: any, observed: number, source: string) => {
+      active.confirmed = observed
+      stateRevision++
+      // Keep any newer request in flight. Its result may represent a subsequent
+      // physical change and is ordered independently of the confirmation.
+      if (this.statusReads.get(state) === this.statusReadOrder) {
+        this.replaceCachedState(state)
+      }
+      finish(active, `confirmed by ${source}; follow-up ended`)
+      active.publish?.(observed)
+    }
+
+    const readForHap = async (readTarget: boolean, publish: (value: number | undefined) => void) => {
+      // The revision check and the HAP write must happen in the same turn.
+      // Returning a plain Promise value to HAP leaves a gap after that check.
+      for (;;) {
+        const revision = stateRevision
+        const state = await this.getState()
+        if (revision !== stateRevision) {
+          continue
+        }
+        const active = command
+        const observed = observe(state)
+        if (active?.expiresAt !== undefined && active.confirmed === undefined
+          && Date.now() < active.expiresAt && observed === active.target) {
+          confirm(active, state, observed, 'status read')
+        }
+        const pendingTarget = command?.confirmed === undefined
+          ? command?.target
+          : undefined
+        publish(readTarget
+          ? pendingTarget ?? lastObserved
+          : lastObserved)
+        return
+      }
+    }
+
+    const setTarget = async (value: number) => {
+      if (!refreshAfterCommand) {
+        await this.setState({ locked: !!value })
+        return
+      }
+
+      if (command && command.confirmed === undefined) {
+        finish(command, 'superseded; follow-up ended')
+      }
+      const active: LockCommand = {
+        id: ++commandId,
+        target: value ? 1 : 0,
+        timers: [],
+      }
+      command = active
+      stateRevision++
+      try {
+        const result = await this.setState({ locked: !!value })
+        if (command !== active) {
+          throw new Error('Lock command superseded')
+        }
+        if (result !== true && result?.success !== true) {
+          throw new Error('Lock command failed')
+        }
+        // Only reads started after the successful write can confirm it.
+        stateRevision++
+        active.expiresAt = Date.now() + LOCK_CONFIRMATION_WINDOW_MS
+        this.replaceCachedState()
+        this.log.debug(`[${this.opts.id}] Lock command ${active.id}: follow-up started for target ${active.target}`)
+        return active
+      } catch (error) {
+        if (command === active) {
+          command = undefined
+          stateRevision++
+          finish(active, 'write failed; follow-up ended')
+        }
+        throw error
+      }
+    }
+
+    const afterSet = (_value: number, service: any, hap: any, active: LockCommand, isCurrent: () => boolean) => {
+      const expiresAt = active.expiresAt
+      if (!isCurrent() || command !== active || expiresAt === undefined) {
+        return
+      }
+      active.publish = (value) => {
+        if (!isCurrent()) {
+          return
+        }
+        service.getCharacteristic(hap.Characteristic.LockCurrentState).updateValue(value)
+        if (command === undefined || command === active) {
+          service.getCharacteristic(hap.Characteristic.LockTargetState).updateValue(value)
+        }
+      }
+      if (active.confirmed !== undefined) {
+        active.publish(lastObserved ?? active.confirmed)
+        return
+      }
+
+      const expiresIn = expiresAt - Date.now()
+      for (const delay of [2000, 6000, 16_000]) {
+        active.timers.push(setTimeout(async () => {
+          if (!isCurrent() || command !== active || active.confirmed !== undefined || Date.now() >= expiresAt) {
+            return
+          }
+          this.log.debug(`[${this.opts.id}] Lock command ${active.id}: requesting status at +${delay} ms`)
+          const state = await this.fetchState()
+          if (!isCurrent() || command !== active || active.confirmed !== undefined || Date.now() >= expiresAt) {
+            return
+          }
+          const observed = observe(state)
+          if (observed === active.target) {
+            confirm(active, state, observed, 'follow-up')
+          }
+        }, Math.max(0, expiresIn - LOCK_CONFIRMATION_WINDOW_MS + delay)))
+      }
+      active.timers.push(setTimeout(() => {
+        if (command === active && active.confirmed === undefined) {
+          command = undefined
+          stateRevision++
+          this.replaceCachedState()
+          finish(active, 'confirmation timed out; follow-up ended')
+          if (isCurrent() && lastObserved !== undefined) {
+            active.publish?.(lastObserved)
+          }
+        }
+      }, Math.max(0, expiresIn)))
+    }
+
+    const lockGetter = (readTarget: boolean) => ({
+      get: readLockState,
+      ...(refreshAfterCommand && {
+        readForHap: (publish: (value: number | undefined) => void) => readForHap(readTarget, publish),
+      }),
+    })
+
     return {
       services: [
         {
           type: 'LockMechanism',
           characteristics: {
-            LockCurrentState: {
-              get: readLockState,
-            },
+            LockCurrentState: lockGetter(false),
             LockTargetState: {
-              get: readLockState,
-              set: async (v: any) => {
-                await this.setState({ locked: !!v })
-              },
+              ...lockGetter(true),
+              set: setTarget,
+              ...(refreshAfterCommand && { afterSet }),
             },
           },
         },
