@@ -32,6 +32,8 @@
   },
   "keywords": [
     "homebridge-plugin",
+    "supports-hap",
+    "supports-matter",
     "switchbot",
     "lights",
     "fan",
